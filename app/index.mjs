@@ -1363,7 +1363,7 @@ on('PUT', '/api/admin/companies/:id', superOnly(async (req, res, { params, body 
 }), { auth: true });
 
 const PUB = path.join(ROOT, 'public');
-const SEC_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' };
+const SEC_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "frame-ancestors 'self' https://alveris-consulting.com https://*.alveris-consulting.com" };
 const server = http.createServer(async (req, res) => {
   for (const [k, v] of Object.entries(SEC_HEADERS)) res.setHeader(k, v);
   const url = new URL(req.url, 'http://x'), p = decodeURIComponent(url.pathname);
