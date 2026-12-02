@@ -21,3 +21,7 @@ cd ~/genius-recrutement && bash securiser
 ```
 
 Pare-feu (entrées : 22, 80, 443 et réseau Docker), LLMNR coupé, et mise à jour automatique : toutes les 5 minutes, le serveur installe la dernière version publiée sur GitHub (branche `main`). Journal : `journalctl -u genius-mise-a-jour`.
+
+## DEZ, sur le même serveur
+
+`installer-dez` installe DEZ (https://dez.alveris-consulting.com) depuis son dépôt privé, avec une clé de lecture propre au serveur, puis un minuteur `dez-mise-a-jour` le relance toutes les 5 minutes. Il ne modifie que son propre bloc du Caddyfile (entre `# DEZ-DEBUT` et `# DEZ-FIN`). Journal : `journalctl -u dez-mise-a-jour`.

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Installe (ou met à jour) DEZ à côté du CRM et de Genius Recrutement, sans les redémarrer.
+#  - le code de DEZ est dans un dépôt GitHub privé, lu avec une clé « lecture seule » propre à ce serveur ;
+#  - tant que cette clé n'est pas acceptée par GitHub, l'adresse DEZ affiche « installation en cours »
+#    et publie la partie publique de la clé sur /cle-deploiement.pub (une clé publique n'est pas un secret) ;
+#  - un minuteur relance ce script toutes les 5 minutes : il ne reconstruit que si le code a changé.
+# Ne touche jamais au bloc de Genius Recrutement ni à celui du CRM. Retour arrière automatique du Caddyfile.
+set -uo pipefail
+DOMAINE=dez.alveris-consulting.com
+APP=dez-app
+VOLUME=dez-data
+DEPOT=git@github.com:consultingalveris-hash/dez.git
+CODE=/opt/dez
+SECRETS=/opt/dez-secrets
+CLE=/root/.ssh/dez_lecture
+ICI="$(cd "$(dirname "$0")" && pwd)"
+log() { echo "[DEZ] $*"; }
+exec 9>/run/installer-dez.lock
+flock -n 9 || { log "Une installation est déjà en cours."; exit 0; }
+
+mkdir -p /root/.ssh "$SECRETS" && chmod 700 /root/.ssh "$SECRETS"
+[ -f "$CLE" ] || { ssh-keygen -q -t ed25519 -N "" -C "serveur-alveris-dez-lecture" -f "$CLE"; log "Clé de lecture créée."; }
+PUB=$(cut -d' ' -f1,2 "$CLE.pub")
+
+C=$(docker ps --format '{{.Names}}' | grep -E 'caddy' | head -n1 || true)
+[ -n "$C" ] || { log "Caddy introuvable, rien fait."; exit 0; }
+CF=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' "$C")
+if [ -z "$CF" ]; then
+  D=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy"}}{{.Source}}{{end}}{{end}}' "$C")
+  [ -n "$D" ] && CF="$D/Caddyfile"
+fi
+[ -n "$CF" ] && [ -f "$CF" ] || { log "Caddyfile introuvable, rien fait."; exit 0; }
+NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$C" | head -n1)
+
+# --- 1. Récupérer le code (si GitHub accepte la clé)
+export GIT_SSH_COMMAND="ssh -i $CLE -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+CODE_OK=0
+if [ -d "$CODE/.git" ]; then
+  git -C "$CODE" fetch -q origin main 2>/dev/null && git -C "$CODE" reset -q --hard origin/main && CODE_OK=1
+else
+  rm -rf "$CODE"
+  git clone -q --depth 20 "$DEPOT" "$CODE" 2>/dev/null && CODE_OK=1
+fi
+[ "$CODE_OK" = 1 ] || log "GitHub n'accepte pas encore la clé de ce serveur (clé publique : $PUB)."
+
+# --- 2. Construire et lancer l'application si le code a changé
+EN_LIGNE=0
+if [ "$CODE_OK" = 1 ]; then
+  if [ ! -f "$SECRETS/dez.env" ]; then
+    { echo "DEZ_SECRET=$(openssl rand -hex 32)"; echo "DEZ_SETUP_CODE=$(tr -d ' \r\n' < "$CODE/config/code-installation")"; } > "$SECRETS/dez.env"
+    chmod 600 "$SECRETS/dez.env"
+  fi
+  REV=$(git -C "$CODE" rev-parse HEAD)
+  if [ "$REV" != "$(cat "$SECRETS/version" 2>/dev/null)" ] || ! docker ps --format '{{.Names}}' | grep -qx "$APP"; then
+    log "Construction de DEZ ($REV)…"
+    if docker build -q -t "$APP:latest" "$CODE" >/dev/null; then
+      docker volume create "$VOLUME" >/dev/null
+      docker rm -f "$APP" >/dev/null 2>&1 || true
+      docker run -d --name "$APP" --restart unless-stopped --network "$NET" \
+        -v "$VOLUME:/data" --env-file "$SECRETS/dez.env" "$APP:latest" >/dev/null
+      sleep 4
+      if docker exec "$APP" python -c "import urllib.request;urllib.request.urlopen('http://localhost:8000/sante')" 2>/dev/null; then
+        echo "$REV" > "$SECRETS/version"; log "DEZ lancé."
+      else
+        log "DEZ ne démarre pas :"; docker logs --tail 20 "$APP"
+      fi
+    else
+      log "Échec de la construction de DEZ."
+    fi
+  fi
+  docker ps --format '{{.Names}}' | grep -qx "$APP" && EN_LIGNE=1
+fi
+
+# --- 3. Bloc Caddy de DEZ (entre deux repères, le reste du fichier n'est pas modifié)
+if [ "$EN_LIGNE" = 1 ]; then
+  CORPS="	request_body {
+		max_size 200MB
+	}
+	reverse_proxy $APP:8000"
+else
+  CORPS="	respond /cle-deploiement.pub \"$PUB\" 200
+	respond \"DEZ : installation en cours.\" 200"
+fi
+BLOC="# DEZ-DEBUT (géré par installer-dez)
+$DOMAINE {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security \"max-age=31536000\"
+		X-Robots-Tag \"noindex, nofollow\"
+		-Server
+	}
+$CORPS
+}
+# DEZ-FIN"
+ACTUEL=$(sed -n '/^# DEZ-DEBUT/,/^# DEZ-FIN/p' "$CF")
+if [ "$ACTUEL" != "$BLOC" ]; then
+  SAUVE="$CF.avant-dez-$(date +%Y%m%d-%H%M%S)"
+  cp -p "$CF" "$SAUVE"
+  NOUVEAU=$(sed '/^# DEZ-DEBUT/,/^# DEZ-FIN/d' "$CF")
+  printf '%s\n\n%s\n' "$NOUVEAU" "$BLOC" > "$CF"
+  if docker exec "$C" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+    docker exec "$C" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
+    log "Adresse $DOMAINE mise à jour."
+  else
+    cat "$SAUVE" > "$CF"
+    log "Configuration refusée : Caddyfile remis comme avant."
+  fi
+fi
+
+# --- 4. Minuteur : relance ce script toutes les 5 minutes (installé une seule fois)
+if [ ! -f /etc/systemd/system/dez-mise-a-jour.timer ]; then
+  cat > /etc/systemd/system/dez-mise-a-jour.service <<UNIT
+[Unit]
+Description=DEZ : installe la dernière version publiée sur GitHub
+After=network-online.target docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash $ICI/installer-dez
+UNIT
+  cat > /etc/systemd/system/dez-mise-a-jour.timer <<'UNIT'
+[Unit]
+Description=Vérifie toutes les 5 minutes s'il existe une nouvelle version de DEZ
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now dez-mise-a-jour.timer >/dev/null 2>&1
+  log "Mise à jour automatique de DEZ active (toutes les 5 minutes)."
+fi
+exit 0

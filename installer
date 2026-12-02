@@ -76,3 +76,6 @@ docker exec "$C" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile 
 docker rm -f "$ANCIEN" >/dev/null 2>&1 || true
 echo
 echo "TERMINE : https://$DOMAINE"
+
+# DEZ (dépôt privé séparé) : installé à côté, sans toucher à ce qui précède.
+bash "$DOSSIER/installer-dez" || true
