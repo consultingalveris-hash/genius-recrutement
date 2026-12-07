@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Installe (ou met à jour) l'espace membres de la formation Centre d'appels, à côté du CRM, de Genius et de DEZ.
+#  - code et vidéos : branche « espace-membres » du dépôt privé DEZ, lue avec la clé de lecture déjà
+#    acceptée par GitHub pour DEZ (aucune nouvelle clé) ;
+#  - vidéos montées en lecture seule dans le conteneur, comptes et progression dans le volume « membres-data » ;
+#  - un minuteur relance ce script toutes les 5 minutes : il ne reconstruit que si le code a changé.
+# Ne modifie que son propre bloc du Caddyfile (entre « # MEMBRES-DEBUT » et « # MEMBRES-FIN »), avec retour arrière.
+set -uo pipefail
+DOMAINE=membres.alveris-consulting.com
+APP=membres-app
+VOLUME=membres-data
+DEPOT=git@github.com:consultingalveris-hash/dez.git
+BRANCHE=espace-membres
+CODE=/opt/membres
+SECRETS=/opt/membres-secrets
+CLE=/root/.ssh/dez_lecture
+ICI="$(cd "$(dirname "$0")" && pwd)"
+log() { echo "[MEMBRES] $*"; }
+exec 8>/run/installer-membres.lock
+flock -n 8 || { log "Une installation est déjà en cours."; exit 0; }
+[ -f "$CLE" ] || { log "Clé de lecture DEZ absente : rien fait (installer-dez la crée)."; exit 0; }
+
+C=$(docker ps --format '{{.Names}}' | grep -E 'caddy' | head -n1 || true)
+[ -n "$C" ] || { log "Caddy introuvable, rien fait."; exit 0; }
+CF=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' "$C")
+if [ -z "$CF" ]; then
+  D=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy"}}{{.Source}}{{end}}{{end}}' "$C")
+  [ -n "$D" ] && CF="$D/Caddyfile"
+fi
+[ -n "$CF" ] && [ -f "$CF" ] || { log "Caddyfile introuvable, rien fait."; exit 0; }
+NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "$C" | head -n1)
+
+# --- 1. Récupérer le code et les vidéos
+export GIT_SSH_COMMAND="ssh -i $CLE -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+CODE_OK=0
+if [ -d "$CODE/.git" ]; then
+  git -C "$CODE" fetch -q --depth 1 origin "$BRANCHE" 2>/dev/null && git -C "$CODE" reset -q --hard FETCH_HEAD && CODE_OK=1
+else
+  rm -rf "$CODE"
+  git clone -q --depth 1 --single-branch --branch "$BRANCHE" "$DEPOT" "$CODE" 2>/dev/null && CODE_OK=1
+fi
+[ "$CODE_OK" = 1 ] || { log "Impossible de lire la branche $BRANCHE pour l'instant."; exit 0; }
+
+# --- 2. Construire et lancer si le code a changé
+mkdir -p "$SECRETS" && chmod 700 "$SECRETS"
+{ echo "ADMIN_CODE=$(tr -d ' \r\n' < "$CODE/config/code-admin")"; echo "HOOK_SECRET=$(tr -d ' \r\n' < "$CODE/config/secret-ventes")"; } > "$SECRETS/membres.env.new"
+chmod 600 "$SECRETS/membres.env.new"
+REV=$(git -C "$CODE" rev-parse HEAD)
+if [ "$REV" != "$(cat "$SECRETS/version" 2>/dev/null)" ] || ! docker ps --format '{{.Names}}' | grep -qx "$APP" || ! cmp -s "$SECRETS/membres.env.new" "$SECRETS/membres.env"; then
+  mv "$SECRETS/membres.env.new" "$SECRETS/membres.env"
+  # Garde le dépôt léger : on ne conserve que la dernière version des vidéos.
+  git -C "$CODE" reflog expire --expire=now --all 2>/dev/null; git -C "$CODE" gc -q --prune=now 2>/dev/null || true
+  log "Construction de l'espace membres ($REV)…"
+  if docker build -q -t "$APP:latest" "$CODE" >/dev/null; then
+    docker volume create "$VOLUME" >/dev/null
+    docker rm -f "$APP" >/dev/null 2>&1 || true
+    docker run -d --name "$APP" --restart unless-stopped --network "$NET" \
+      -v "$VOLUME:/data" -v "$CODE/media:/media:ro" --env-file "$SECRETS/membres.env" \
+      -e BASE_URL="https://$DOMAINE" -e ADMIN_EMAIL=consultingalveris@gmail.com "$APP:latest" >/dev/null
+    sleep 4
+    if docker exec "$APP" node -e "fetch('http://localhost:3000/sante').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
+      echo "$REV" > "$SECRETS/version"; log "Espace membres lancé."
+    else
+      log "L'espace membres ne démarre pas :"; docker logs --tail 20 "$APP"
+    fi
+  else
+    log "Échec de la construction."
+  fi
+else
+  rm -f "$SECRETS/membres.env.new"
+fi
+
+# --- 3. Bloc Caddy (entre deux repères, le reste du fichier n'est pas modifié)
+if docker ps --format '{{.Names}}' | grep -qx "$APP"; then
+  BLOC="# MEMBRES-DEBUT (géré par installer-membres)
+$DOMAINE {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security \"max-age=31536000\"
+		X-Robots-Tag \"noindex, nofollow\"
+		-Server
+	}
+	request_body {
+		max_size 2MB
+	}
+	reverse_proxy $APP:3000
+}
+# MEMBRES-FIN"
+  ACTUEL=$(sed -n '/^# MEMBRES-DEBUT/,/^# MEMBRES-FIN/p' "$CF")
+  if [ "$ACTUEL" != "$BLOC" ]; then
+    SAUVE="$CF.avant-membres-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$CF" "$SAUVE"
+    NOUVEAU=$(sed '/^# MEMBRES-DEBUT/,/^# MEMBRES-FIN/d' "$CF")
+    printf '%s\n\n%s\n' "$NOUVEAU" "$BLOC" > "$CF"
+    if docker exec "$C" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+      docker exec "$C" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1
+      log "Adresse $DOMAINE mise à jour."
+    else
+      cat "$SAUVE" > "$CF"
+      log "Configuration refusée : Caddyfile remis comme avant."
+    fi
+  fi
+fi
+
+# --- 4. Minuteur : relance ce script toutes les 5 minutes (installé une seule fois)
+if [ ! -f /etc/systemd/system/membres-mise-a-jour.timer ]; then
+  cat > /etc/systemd/system/membres-mise-a-jour.service <<UNIT
+[Unit]
+Description=Espace membres : installe la dernière version publiée sur GitHub
+After=network-online.target docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash $ICI/installer-membres
+UNIT
+  cat > /etc/systemd/system/membres-mise-a-jour.timer <<'UNIT'
+[Unit]
+Description=Vérifie toutes les 5 minutes s'il existe une nouvelle version de l'espace membres
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now membres-mise-a-jour.timer >/dev/null 2>&1
+  log "Mise à jour automatique de l'espace membres active (toutes les 5 minutes)."
+fi
+exit 0

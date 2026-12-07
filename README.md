@@ -25,3 +25,7 @@ Pare-feu (entrées : 22, 80, 443 et réseau Docker), LLMNR coupé, et mise à jo
 ## DEZ, sur le même serveur
 
 `installer-dez` installe DEZ (https://dez.alveris-consulting.com) depuis son dépôt privé, avec une clé de lecture propre au serveur, puis un minuteur `dez-mise-a-jour` le relance toutes les 5 minutes. Il ne modifie que son propre bloc du Caddyfile (entre `# DEZ-DEBUT` et `# DEZ-FIN`). Journal : `journalctl -u dez-mise-a-jour`.
+
+## Espace membres, sur le même serveur
+
+`installer-membres` installe l'espace membres de la formation Centre d'appels (https://membres.alveris-consulting.com) depuis la branche privée `espace-membres` du dépôt DEZ, avec la même clé de lecture que DEZ. Les vidéos y sont montées en lecture seule ; comptes et progression dans le volume Docker `membres-data`. Un minuteur `membres-mise-a-jour` le relance toutes les 5 minutes. Il ne modifie que son propre bloc du Caddyfile (entre `# MEMBRES-DEBUT` et `# MEMBRES-FIN`). Journal : `journalctl -u membres-mise-a-jour`.

@@ -79,3 +79,6 @@ echo "TERMINE : https://$DOMAINE"
 
 # DEZ (dépôt privé séparé) : installé à côté, sans toucher à ce qui précède.
 bash "$DOSSIER/installer-dez" || true
+
+# Espace membres de la formation Centre d'appels (branche privée du dépôt DEZ) : installé à côté.
+bash "$DOSSIER/installer-membres" || true
